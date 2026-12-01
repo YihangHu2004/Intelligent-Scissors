@@ -39,4 +39,4 @@ src/*
 !src/project/**
 
 ### Mac OS ###
-.DS_Store
+.DS_Storesmoke/
