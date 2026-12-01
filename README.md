@@ -33,6 +33,7 @@ cd Intelligent-Scissors
 On Windows, or without the script:
 
 ```bash
+mkdir out
 javac -encoding UTF-8 -d out src/project/*.java
 java -cp out project.IntelligentScissors
 ```
@@ -96,6 +97,7 @@ The demo image is synthetic (drawn by `tools/make_scene.py`), so it carries no l
 The frames come from the real `ImagePanel`, driven by synthetic mouse events:
 
 ```bash
+mkdir -p out
 javac -encoding UTF-8 -d out src/project/*.java tools/DemoRecorder.java
 java -Djava.awt.headless=true -cp out DemoRecorder docs/assets/demo-input.png tools/demo-outline.txt rec
 python3 tools/make_gif.py rec/frames docs/assets/demo.gif

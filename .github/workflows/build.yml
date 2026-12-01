@@ -20,7 +20,7 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
       - name: Compile
-        run: javac -encoding UTF-8 -Xlint:all -d out src/project/*.java
+        run: mkdir -p out && javac -encoding UTF-8 -Xlint:all -d out src/project/*.java
       - name: Headless smoke test (drive the real panel, close a contour)
         run: |
           javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java
