@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "17", "21"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Compile
+        run: mkdir -p out && javac -encoding UTF-8 -Xlint:all -d out src/project/*.java
+      - name: Headless smoke test (drive the real panel, close a contour)
+        run: |
+          javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java
+          java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt smoke 2>/dev/null
+          test -s smoke/cutout.png
+      - name: Package jar
+        run: jar cfe IntelligentScissors.jar project.IntelligentScissors -C out project
+      - uses: actions/upload-artifact@v4
+        if: matrix.java == '8'
+        with:
+          name: IntelligentScissors-jar
+          path: IntelligentScissors.jar
