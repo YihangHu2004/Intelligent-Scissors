@@ -1,7 +1,7 @@
 # Intelligent Scissors Project Analysis
 
 ## 1. Project Overview
-This project, located in `untitled/src/project`, implements a semi-automatic image segmentation tool based on the Live-Wire (Intelligent Scissors) paradigm.
+This project, located in `src/project`, implements a semi-automatic image segmentation tool based on the Live-Wire (Intelligent Scissors) paradigm.
 
 Primary workflow:
 1. The user selects and loads an image.
@@ -43,19 +43,19 @@ Primary workflow:
 The concrete edge cost between neighboring pixels follows:
 
 $$
-	ext{weight}(p, q)=\frac{1}{1+\frac{G(p)+G(q)}{2}}
+\text{weight}(p, q)=\frac{1}{1+\frac{G(p)+G(q)}{2}}
 $$
 
 Diagonal transitions apply geometric correction:
 
 $$
-	ext{cost}_{diag}=\text{weight}\cdot\sqrt{2}
+\text{cost}_{diag}=\text{weight}\cdot\sqrt{2}
 $$
 
 Relaxation is performed with:
 
 $$
-	ext{newDist}=\text{dist}[x][y]+\text{cost}
+\text{newDist}=\text{dist}[x][y]+\text{cost}
 $$
 
 If `newDist < dist[nx][ny]`, the algorithm updates:
@@ -104,7 +104,7 @@ To ensure stable execution under JDK 1.8, the following updates were applied:
 3. Compiled with explicit UTF-8 encoding to avoid character-set related build failures.
 
 ## 6. Local Build and Run
-Execute from `untitled/src`:
+Execute from `src`:
 
 ```bash
 javac -encoding UTF-8 -source 8 -target 8 project/*.java

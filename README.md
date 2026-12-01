@@ -1,178 +1,119 @@
-# Intelligent Scissors
+<h1 align="center">Intelligent Scissors</h1>
 
-A Java Swing implementation of **Live-Wire (Intelligent Scissors)** for semi-automatic image segmentation.
+<p align="center">
+  <b>Click a few points, get a pixel-accurate cut-out.</b><br>
+  A dependency-free Java Swing implementation of the Live-Wire segmentation algorithm.
+</p>
 
-This project lets users extract object regions by placing sparse seed points while the system computes edge-aligned shortest paths in real time.
+<p align="center">
+  <a href="https://github.com/YihangHu2004/Intelligent-Scissors/actions/workflows/build.yml"><img src="https://github.com/YihangHu2004/Intelligent-Scissors/actions/workflows/build.yml/badge.svg" alt="build"></a>
+  <img src="https://img.shields.io/badge/Java-8%2B-ED8B00?logo=openjdk&logoColor=white" alt="Java 8+">
+  <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="no dependencies">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
+</p>
 
-## Highlights
+<p align="center">
+  <img src="docs/assets/demo.gif" width="520" alt="Live-wire tracing an apple: the contour snaps to the edge as the cursor moves, six clicks close it, and the cut-out appears on a transparent background">
+</p>
 
-- Real-time live-wire path preview while moving the cursor.
-- Edge-aware segmentation using Sobel gradient + Dijkstra shortest path.
-- Cursor snapping to stronger local edges for improved contour adherence.
-- Automatic virtual seed insertion to reduce repetitive clicks.
-- Region extraction to transparent PNG with save dialog support.
-- Right-click immediate stop flow with optional save-before-exit.
-- Java 8 compatibility.
+You drop a seed on an object's edge and move the mouse. The path from the seed to the cursor is the
+cheapest route through the image, and cheap means *along strong edges*, so the wire hugs the boundary
+by itself. Click to lock a segment and keep going. Close the loop and you get the object as a transparent PNG.
 
-## Demo Workflow
+## Quick start
 
-1. Launch the app and choose an image.
-2. Click once to place the first seed.
-3. Move the mouse to preview the optimal boundary path.
-4. Click to confirm additional contour segments.
-5. Click near the first seed to close the contour.
-6. Preview opens in a new window and prompts to save as PNG.
-
-## Core Algorithms
-
-### 1) Sobel Gradient Estimation
-
-For each pixel, the project computes:
-
-$$
-G = \sqrt{G_x^2 + G_y^2}
-$$
-
-where $G_x$ and $G_y$ are obtained from 3x3 Sobel kernels. The resulting gradient map represents edge strength and drives path costs.
-
-### 2) Edge-Weighted Dijkstra
-
-Pixels are modeled as graph vertices with 8-neighborhood connectivity. Path search runs from the latest seed using a priority queue.
-
-Cost is inversely correlated with local gradient, so lower-cost paths naturally follow strong boundaries.
-
-Approximate complexity per run:
-
-$$
-O(E \log V)
-$$
-
-with $V = W \times H$ and $E \approx 8V$.
-
-### 3) Practical Cost Model Used in This Project
-
-The implementation follows the report's edge-driven weighting strategy:
-
-$$
-	ext{weight}(p, q) = \frac{1}{1 + \frac{G(p)+G(q)}{2}}
-$$
-
-where $G(\cdot)$ is Sobel gradient magnitude. For diagonal moves, an additional Euclidean correction is applied:
-
-$$
-	ext{cost} = \text{weight} \cdot \sqrt{2}
-$$
-
-for diagonal neighbors, and `cost = weight` for axial neighbors.
-
-This design encourages paths to pass through high-gradient pixels, which are more likely to be perceptual boundaries.
-
-### 4) Shortest-Path State Representation
-
-As documented in the report and implemented in code:
-
-- `dist[x][y]`: current best distance from active seed.
-- `parentX[x][y]`, `parentY[x][y]`: predecessor pointers for path reconstruction.
-- `PriorityQueue<Node>`: min-priority frontier for Dijkstra expansion.
-- `dirs`: 8-neighborhood offset table.
-
-## Architecture
-
-```text
-src/project
-|- IntelligentScissors.java    # app entry, UI bootstrap, image selection
-|- ImagePanel.java             # interaction engine, Dijkstra, rendering, extraction
-|- GradientCalculator.java     # Sobel gradient computation
-|- PROJECT_ANALYSIS.md         # detailed technical analysis
-```
-
-## Build and Run
-
-From repository root:
+Requires a JDK 8 or newer. No build tool, no libraries.
 
 ```bash
-cd src
-javac -encoding UTF-8 -source 8 -target 8 project/*.java
-java project.IntelligentScissors
+git clone https://github.com/YihangHu2004/Intelligent-Scissors.git
+cd Intelligent-Scissors
+./run.sh            # compiles into out/ and opens the image picker
 ```
+
+On Windows, or without the script:
+
+```bash
+javac -encoding UTF-8 -d out src/project/*.java
+java -cp out project.IntelligentScissors
+```
+
+`./run.sh --jar` builds a double-clickable `out/IntelligentScissors.jar`. CI also uploads one on every push.
+
+## How it works
+
+<p align="center">
+  <img src="docs/assets/pipeline.png" alt="Left: Sobel gradient map, where edges are bright. Middle: the traced contour with yellow seed points. Right: the extracted object on a transparent background.">
+</p>
+<p align="center"><sub>Sobel edge strength → shortest path between seeds → polygon fill to a transparent PNG</sub></p>
+
+1. **Edge map.** A 3×3 Sobel filter gives each pixel an edge strength $G = \sqrt{G_x^2 + G_y^2}$ (left).
+2. **Cost graph.** Every pixel is a node connected to its 8 neighbours. Stepping between two pixels costs
+   $\frac{1}{1 + \frac{G(p)+G(q)}{2}}$, times $\sqrt{2}$ for a diagonal step, so crossing a strong edge is cheap.
+3. **Live wire.** Dijkstra runs once from each new seed and stores a parent pointer for every pixel.
+   Each mouse move then only walks those pointers back from the cursor, which is fast enough to redraw on every move (middle).
+4. **Cut-out.** The locked segments form a closed polygon. Pixels inside it are copied into an ARGB image
+   and everything else is transparent (right).
+
+The middle panel also shows how the algorithm behaves: between the two top seeds the wire runs up and around the
+stem, because that is the strongest edge on the way. That is why the stem ends up in the cut-out.
+
+### Interaction extras
+
+| Feature | What it does | Knob |
+|---|---|---|
+| **Cursor snapping** | The target jumps to the strongest edge pixel within a radius of the cursor, so you don't need to aim precisely | slider, `0`–`10` px (`0` = off) |
+| **Boundary freezing** | Every 200 ms the live wire is sampled. When a new sample shares ≥ 40 pixels with an earlier one that is > 100 px away, the shared part is promoted to a seed automatically | `INTERVAL`, `overlapThreshold`, `minDistance` in `ImagePanel` |
+| **Stop dialog** | Right-click → *Yes* saves the last cut-out and exits, *No* exits, *Cancel* resumes | |
 
 ## Controls
 
-- Left click: place a seed point / confirm current segment.
-- Move mouse: update live-wire segment.
-- Click near first seed: close contour and extract region.
-- Slider: adjust cursor snap radius (0 disables snapping).
-- Right click: immediately open stop dialog.
+| Action | Effect |
+|---|---|
+| Left click | Place the first seed, or lock the current segment |
+| Move mouse | Preview the live wire (red) from the last seed |
+| Click within 5 px of the first seed | Close the contour, preview the cut-out, offer to save it as PNG |
+| Slider | Cursor snap radius |
+| Right click | Stop dialog |
 
-## Advanced Interaction Features
+## Project layout
 
-### Cursor Snapping
+```text
+src/project/
+  IntelligentScissors.java   entry point: image picker, window, snap slider
+  ImagePanel.java            interaction, Dijkstra, rendering, boundary freezing, extraction
+  GradientCalculator.java    Sobel gradient magnitude
+  PROJECT_ANALYSIS.md        longer technical write-up
+tools/
+  DemoRecorder.java          drives the real ImagePanel headlessly; produces the README assets and the CI smoke test
+  make_scene.py, make_gif.py synthetic demo image and GIF assembly (Python + Pillow)
+docs/assets/                 demo.gif, pipeline.png, demo-input.png
+```
 
-During `mouseMoved`, the panel scans a local neighborhood centered at the cursor and selects the pixel with the highest gradient as the effective target point.
+<details>
+<summary><b>Regenerating the demo assets</b></summary>
 
-- User-adjustable range: `snapRadius` in `[0, 10]`.
-- `0` means no snapping.
-- Larger values increase edge attraction robustness but may slightly reduce fine-grained manual precision.
+The demo image is synthetic (drawn by `tools/make_scene.py`), so it carries no licensing questions.
+The frames come from the real `ImagePanel`, driven by synthetic mouse events:
 
-### Boundary Freezing (Virtual Seeds)
+```bash
+javac -encoding UTF-8 -d out src/project/*.java tools/DemoRecorder.java
+java -Djava.awt.headless=true -cp out DemoRecorder docs/assets/demo-input.png tools/demo-outline.txt rec
+python3 tools/make_gif.py rec/frames docs/assets/demo.gif
+```
 
-To reduce repetitive clicking, the project includes a virtual path stabilization mechanism:
+The recorder stops the boundary-freezing timer so the recording comes out the same every time. Expect one harmless
+`HeadlessException` from the cut-out preview window.
+</details>
 
-- Update interval: `INTERVAL = 200 ms`.
-- Overlap trigger: `overlapThreshold = 40` pixels.
-- Minimum path spacing: `minDistance = 100`.
+## Limitations and roadmap
 
-If a newly sampled virtual path overlaps sufficiently with a prior one, the system promotes a stable overlap endpoint to a real seed, effectively freezing part of the contour.
-
-This behavior aligns with the report's objective of improving segmentation continuity and reducing user effort.
-
-## Right-Click Stop Behavior
-
-When right-clicking in the image panel, the application opens a stop confirmation dialog:
-
-1. `Yes`: save extracted result (if available), then exit.
-2. `No`: exit immediately without saving.
-3. `Cancel`: keep the application running.
-
-If no extracted region is available yet, selecting `Yes` shows a secondary confirmation before exiting.
-
-## Output Behavior
-
-After contour closure:
-
-1. The extracted region is displayed in a separate window.
-2. A save prompt appears.
-3. If confirmed, the result is saved as PNG (extension auto-appended when missing).
-
-## Compatibility
-
-- JDK: 1.8+
-- Encoding: UTF-8 recommended during compilation.
-- OS: tested in Windows development environment.
-
-## Known Limitations
-
-- Full-image Dijkstra recomputation can be expensive on large images.
-- Memory usage grows with image resolution due to distance and parent grids.
-- Path computation currently runs on the UI thread.
-- Current extraction is designed for interactive foreground selection and does not include post-processing (e.g., alpha matting refinement).
-
-## Roadmap
-
-- Move heavy shortest-path computation to a background worker thread.
-- Add undo/reset contour operations.
-- Add export presets (PNG with alpha, mask-only output).
-- Introduce Maven or Gradle structure and automated tests.
-
-## Contributing
-
-Contributions are welcome. Suggested workflow:
-
-1. Fork the repository.
-2. Create a feature branch.
-3. Keep commits focused and descriptive.
-4. Submit a pull request with validation details.
+- Each seed runs Dijkstra over the whole image on the UI thread, so clicks lag on large photos.
+  Next steps: a background worker and a search bounded around the cursor.
+- The distance and parent grids use memory proportional to image size.
+- No undo yet: a stray click means starting over.
+- The cut-out is a hard polygon mask, with no feathering or alpha matting.
+- Planned: undo/reset, mask-only export, unit tests for the cost function and path reconstruction.
 
 ## License
 
-No license file is currently provided. Add a `LICENSE` file before public reuse or distribution.
+[MIT](LICENSE) © Yihang Hu
