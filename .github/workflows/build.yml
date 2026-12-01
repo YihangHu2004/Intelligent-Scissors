@@ -24,7 +24,7 @@ jobs:
       - name: Headless smoke test (drive the real panel, close a contour)
         run: |
           javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java
-          java -Djava.awt.headless=true -cp out DemoRecorder docs/assets/demo-input.png tools/demo-outline.txt smoke 2>/dev/null
+          java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt smoke 2>/dev/null
           test -s smoke/cutout.png
       - name: Package jar
         run: jar cfe IntelligentScissors.jar project.IntelligentScissors -C out project
