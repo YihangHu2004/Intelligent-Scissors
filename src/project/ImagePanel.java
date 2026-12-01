@@ -22,8 +22,17 @@ import javax.imageio.ImageIO;
 public class ImagePanel extends JPanel implements MouseListener, MouseMotionListener {
     private final BufferedImage originalImage; // Source image.
     private final double[][] gradient; // Edge strength map.
-    private double[][] dist; // Distance map from the active seed.
-    private int[][] parentX, parentY; // Parent pointers for path backtracking.
+    private final int width, height; // Image size; pixel (x, y) has index y * width + x.
+    // Shortest-path state for the active seed. Arrays are allocated once and reused:
+    // a pixel's entries are only valid when stamp[i] == generation, so starting a new
+    // seed is O(1) instead of clearing every array.
+    private final double[] dist; // Best known distance from the active seed.
+    private final int[] parent; // Predecessor index, for path backtracking.
+    private final int[] stamp; // Generation in which dist/parent were last written.
+    private final boolean[] settled; // Final distance known (valid when stamp matches).
+    private int generation = 0;
+    private int seedIndex = -1;
+    private final MinHeap frontier = new MinHeap(); // Dijkstra frontier, kept between calls.
     private final List<Point> seeds = new ArrayList<>(); // User-confirmed seed points.
     private final List<List<Point>> finalPaths = new ArrayList<>(); // Confirmed contour segments.
     private List<Point> currentPath = new ArrayList<>(); // Live path from seed to cursor.
@@ -48,6 +57,13 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
 
     public ImagePanel(BufferedImage img) {
         this.originalImage = img;
+        this.width = img.getWidth();
+        this.height = img.getHeight();
+        int n = width * height;
+        this.dist = new double[n];
+        this.parent = new int[n];
+        this.stamp = new int[n];
+        this.settled = new boolean[n];
         setPreferredSize(new Dimension(img.getWidth(), img.getHeight()));
         addMouseListener(this);
         addMouseMotionListener(this);
@@ -72,75 +88,76 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         this.snapRadius = radius;
     }
 
-    // Compute shortest-path tree from the latest seed using Dijkstra.
+    // Start a new shortest-path tree at (sx, sy).
+    //
+    // The search is lazy: nothing is expanded here. buildPath() settles pixels in
+    // Dijkstra order only until the requested target is final, and the frontier is
+    // kept, so later requests continue where the last one stopped. A click is O(1),
+    // and a mouse move only pays for the pixels closer to the seed than the cursor
+    // that have not been settled yet. Paths are identical in cost to a full
+    // Dijkstra pass, because Dijkstra settles pixels in order of distance.
     private void computePathsFromSeed(int sx, int sy) {
-        int w = originalImage.getWidth(), h = originalImage.getHeight();
-        parentX = new int[w][h];
-        parentY = new int[w][h];
-        dist = new double[w][h];
-
-        // Initialize distance field to infinity.
-        for (int x = 0; x < w; x++) {
-            Arrays.fill(dist[x], Double.POSITIVE_INFINITY);
+        generation++;
+        if (generation == Integer.MAX_VALUE) { // practically never; keeps stamps unambiguous
+            Arrays.fill(stamp, 0);
+            generation = 1;
         }
+        frontier.clear();
+        seedIndex = sy * width + sx;
+        stamp[seedIndex] = generation;
+        dist[seedIndex] = 0.0;
+        parent[seedIndex] = -1;
+        settled[seedIndex] = false;
+        frontier.push(seedIndex, 0.0);
+    }
 
-        // Dijkstra search with a priority queue.
-        PriorityQueue<Node> pq = new PriorityQueue<>();
-        dist[sx][sy] = 0.0;
-        pq.offer(new Node(sx, sy, 0.0));
+    // Expand the frontier until pixel `target` has its final distance.
+    private void settleUpTo(int target) {
+        if (stamp[target] == generation && settled[target]) return;
+        final double diagCost = Math.sqrt(2);
+        while (!frontier.isEmpty()) {
+            double d = frontier.peekKey();
+            int i = frontier.pop();
+            if (settled[i] || d > dist[i]) continue; // stale heap entry (same generation by construction)
+            settled[i] = true;
 
-        // 8-neighborhood directions.
-        int[][] dirs = {
-                {-1, -1}, {-1, 0}, {-1, 1},
-                {0, -1},          {0, 1},
-                {1, -1}, {1, 0}, {1, 1}
-        };
-        double diagCost = Math.sqrt(2);
+            int x = i % width, y = i / width;
+            double gradP = gradient[x][y];
+            for (int dy = -1; dy <= 1; dy++) {
+                int ny = y + dy;
+                if (ny < 0 || ny >= height) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = x + dx;
+                    if (nx < 0 || nx >= width) continue;
+                    int j = ny * width + nx;
+                    boolean fresh = stamp[j] != generation;
+                    if (!fresh && settled[j]) continue;
 
-        while (!pq.isEmpty()) {
-            Node node = pq.poll();
-            int x = node.x, y = node.y;
-
-            // Skip stale queue entries.
-            if (node.dist > dist[x][y]) continue;
-
-            // Relax neighboring vertices.
-            for (int[] d : dirs) {
-                int nx = x + d[0], ny = y + d[1];
-                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-
-                // Compute edge cost from (x, y) to (nx, ny).
-                double gradP = gradient[x][y];
-                double gradQ = gradient[nx][ny];
-                double weight = 1.0 / (1.0 + (gradP + gradQ) * 0.5);
-                double cost = (d[0] != 0 && d[1] != 0) ? weight * diagCost : weight;
-
-                double newDist = this.dist[x][y] + cost;
-                if (newDist < this.dist[nx][ny]) {
-                    this.dist[nx][ny] = newDist;
-                    parentX[nx][ny] = x;
-                    parentY[nx][ny] = y;
-                    pq.offer(new Node(nx, ny, newDist));
+                    // Edge cost: cheap across strong gradients, sqrt(2) longer on diagonals.
+                    double weight = 1.0 / (1.0 + (gradP + gradient[nx][ny]) * 0.5);
+                    double nd = d + ((dx != 0 && dy != 0) ? weight * diagCost : weight);
+                    if (fresh || nd < dist[j]) {
+                        stamp[j] = generation;
+                        settled[j] = false;
+                        dist[j] = nd;
+                        parent[j] = i;
+                        frontier.push(j, nd);
+                    }
                 }
             }
+            if (i == target) return;
         }
     }
 
-    // Reconstruct shortest path from target (tx, ty) back to active seed.
+    // Reconstruct the shortest path from the active seed to (tx, ty).
     private List<Point> buildPath(int tx, int ty) {
+        int target = ty * width + tx;
+        settleUpTo(target);
         LinkedList<Point> path = new LinkedList<>();
-        int x = tx, y = ty;
-
-        // Backtrack through parent pointers until the seed is reached.
-        while (dist[x][y] != 0.0) {
-            path.addFirst(new Point(x, y)); // Prepend to preserve forward order.
-            int px = parentX[x][y];
-            int py = parentY[x][y];
-            x = px;
-            y = py;
+        for (int i = target; i != -1; i = parent[i]) {
+            path.addFirst(new Point(i % width, i / width)); // Prepend to preserve forward order.
         }
-        path.addFirst(new Point(x, y)); // Include seed point.
-
         return path;
     }
 
@@ -455,20 +472,51 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
     public void mouseExited(MouseEvent e) {}
     public void mouseDragged(MouseEvent e) {}
 
-    // Priority-queue node used by Dijkstra search.
-    private static class Node implements Comparable<Node> {
-        int x, y;
-        double dist;
+    // Binary min-heap of (pixel index, distance) in primitive arrays: no object per
+    // entry, unlike PriorityQueue<Node>. Duplicates are allowed; stale ones are skipped.
+    private static final class MinHeap {
+        private int[] node = new int[1024];
+        private double[] key = new double[1024];
+        private int size = 0;
 
-        Node(int x, int y, double d) {
-            this.x = x;
-            this.y = y;
-            this.dist = d;
+        void clear() { size = 0; }
+        boolean isEmpty() { return size == 0; }
+        double peekKey() { return key[0]; }
+
+        void push(int n, double k) {
+            if (size == node.length) {
+                node = Arrays.copyOf(node, size * 2);
+                key = Arrays.copyOf(key, size * 2);
+            }
+            int i = size++;
+            while (i > 0) { // sift up
+                int p = (i - 1) >>> 1;
+                if (key[p] <= k) break;
+                node[i] = node[p];
+                key[i] = key[p];
+                i = p;
+            }
+            node[i] = n;
+            key[i] = k;
         }
 
-        @Override
-        public int compareTo(Node other) {
-            return Double.compare(this.dist, other.dist);
+        int pop() {
+            int top = node[0];
+            int n = node[--size];
+            double k = key[size];
+            int i = 0;
+            int half = size >>> 1;
+            while (i < half) { // sift down
+                int c = 2 * i + 1;
+                if (c + 1 < size && key[c + 1] < key[c]) c++;
+                if (k <= key[c]) break;
+                node[i] = node[c];
+                key[i] = key[c];
+                i = c;
+            }
+            node[i] = n;
+            key[i] = k;
+            return top;
         }
     }
 }

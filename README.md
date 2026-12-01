@@ -50,8 +50,10 @@ java -cp out project.IntelligentScissors
 1. **Edge map.** A 3×3 Sobel filter gives each pixel an edge strength $G = \sqrt{G_x^2 + G_y^2}$ (left).
 2. **Cost graph.** Every pixel is a node connected to its 8 neighbours. Stepping between two pixels costs
    $\frac{1}{1 + \frac{G(p)+G(q)}{2}}$, times $\sqrt{2}$ for a diagonal step, so crossing a strong edge is cheap.
-3. **Live wire.** Dijkstra runs once from each new seed and stores a parent pointer for every pixel.
-   Each mouse move then only walks those pointers back from the cursor, which is fast enough to redraw on every move (middle).
+3. **Live wire.** Each seed starts a Dijkstra search, but a *lazy* one: it settles pixels in order of distance
+   only until the pixel under the cursor is final, then pauses. The next mouse move resumes it. Since Dijkstra settles
+   pixels in distance order, the result is exactly as short as a full pass. The path itself is the chain of parent
+   pointers walked back from the cursor (middle).
 4. **Cut-out.** The locked segments form a closed polygon. Pixels inside it are copied into an ARGB image
    and everything else is transparent (right).
 
@@ -79,32 +81,41 @@ All three are real photographs from scikit-image's sample data, traced by the re
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.png">
-    <img src="docs/assets/perf-light.png" width="720" alt="Line chart: time per click grows linearly with image size, 31 ms at 0.1 MP, 376 ms at 1 MP, 1.7 s at 4 MP. The 100 ms instant threshold is crossed at about 0.3 MP.">
+    <img src="docs/assets/perf-light.png" width="720" alt="Line chart, before versus after: time from a click until the live wire reaches a cursor 100 px away. Before grows linearly to 1.7 s at 4 MP. After stays between 9 and 73 ms at every size, under the 100 ms instant threshold.">
   </picture>
 </p>
 
-Measured on an Apple M5 with JDK 27, using the espresso photo resized to each size
-(median of repeated runs, see `tools/Benchmark.java`):
+Every click used to run Dijkstra over the whole image before the wire could appear. That took about 0.4 s per
+megapixel, on the UI thread. Now a click only resets the search, and each mouse move searches just as far as the
+cursor needs. Paths are unchanged: `tests/PathCorrectnessTest.java` checks thousands of them against a textbook
+Dijkstra.
 
-| Image size | Pixels | Open image (Sobel) | **Each click** (Dijkstra) | Each mouse move (path walk) | Memory held |
-|---|---|---:|---:|---:|---:|
-| 0.1 MP | 387×258 | 7 ms | **31 ms** | 0.006 ms | 3 MB |
-| 0.25 MP | 612×408 | 11 ms | **85 ms** | 0.006 ms | 6 MB |
-| 0.5 MP | 866×577 | 22 ms | **181 ms** | 0.007 ms | 11 MB |
-| 1 MP | 1224×816 | 43 ms | **376 ms** | 0.009 ms | 23 MB |
-| 2 MP | 1733×1155 | 85 ms | **799 ms** | 0.014 ms | 46 MB |
-| 4 MP | 2450×1633 | 166 ms | **1.74 s** | 0.026 ms | 93 MB |
+Measured on an Apple M5 with JDK 27, espresso photo resized to each size, medians (`tools/Benchmark.java`):
 
-What the numbers say:
+| Image size | Click, before → after | **Click → wire at 100 px**, before → after | Click → wire at 250 px, after | Worst case: whole image searched, before → after |
+|---|---:|---:|---:|---:|
+| 0.1 MP | 30 ms → 0.002 ms | 30 ms → **9 ms** | 18 ms | 30 ms → 22 ms |
+| 0.25 MP | 84 ms → 0.001 ms | 84 ms → **20 ms** | 33 ms | 91 ms → 58 ms |
+| 0.5 MP | 178 ms → 0.001 ms | 177 ms → **44 ms** | 48 ms | 180 ms → 123 ms |
+| 1 MP | 374 ms → <0.001 ms | 376 ms → **59 ms** | 118 ms | 380 ms → 263 ms |
+| 2 MP | 795 ms → <0.001 ms | 794 ms → **73 ms** | 156 ms | 797 ms → 539 ms |
+| 4 MP | 1.73 s → <0.001 ms | 1.74 s → **63 ms** | 426 ms | 1.74 s → 1.14 s |
 
-- **Moving the mouse is essentially free.** Walking the parent pointers takes microseconds even at 4 MP,
-  so the live wire keeps up with the cursor at any size.
-- **Clicks are the bottleneck.** Each click reruns Dijkstra over every pixel, costing about 0.4 s per megapixel.
-  It stays under the 100 ms "instant" threshold only up to about 0.25 MP, and it runs on the UI thread, so the window freezes meanwhile.
-- **Memory is about 24 bytes per pixel** (8 B gradient + 8 B distance + 2 × 4 B parent pointers), linear and predictable.
+What changed and why:
 
-The obvious fix: run Dijkstra on a worker thread, and stop expanding once the frontier passes the cursor
-(or limit it to a band around the cursor). That should make most clicks much cheaper than a full pass (not implemented or measured yet).
+- **Lazy search.** Only the region closer to the seed than the cursor (in path cost, not pixels) gets searched. That
+  depends on how far you reach, not on how big the photo is, so at 4 MP the first wire is about 28× faster.
+- **Search state is kept between moves.** A cursor sweeping outward pays for each new ring of pixels once.
+  Moving back over searched ground costs microseconds.
+- **Flat primitive arrays and a hand-written binary heap** replace `double[][]`, two `int[][]` parent grids and
+  `PriorityQueue<Node>` (one object per queue entry). That makes even the worst case, a cursor at the far corner,
+  about 1.5× faster than before.
+- **O(1) reset per click.** Arrays are allocated once per image and tagged with a generation number, so a new seed
+  doesn't clear millions of entries.
+- **Memory is unchanged at about 25 bytes per pixel** (8 B gradient + 8 B distance + 4 B parent + 4 B generation + 1 B settled flag).
+
+Still open: the search still runs on the UI thread, so reaching far across a 4 MP photo in one jump can freeze
+the window for a few hundred ms (worst case about 1.1 s).
 
 ### Interaction extras
 
@@ -131,18 +142,20 @@ src/project/
   IntelligentScissors.java   entry point: image picker, window, snap slider
   ImagePanel.java            interaction, Dijkstra, rendering, boundary freezing, extraction
   GradientCalculator.java    Sobel gradient magnitude
+tests/
+  PathCorrectnessTest.java   live-wire paths vs. a textbook Dijkstra (run by CI)
   PROJECT_ANALYSIS.md        longer technical write-up
 tools/
   DemoRecorder.java          drives the real ImagePanel headlessly; produces the demo assets and the CI smoke test
-  Benchmark.java             timing and memory across image sizes -> CSV
+  Benchmark.java             timing and memory across image sizes -> CSV (works on old versions too)
   seeds/*.txt                seed points used for each sample photo
   make_gif.py, plot_benchmark.py   GIF assembly and chart (Python + Pillow / matplotlib)
 docs/samples/                sample photos (scikit-image data, CC0 / public domain)
-docs/assets/                 demo.gif, pipeline.jpg, gallery.jpg, perf-*.png, benchmark.csv
+docs/assets/                 demo.gif, pipeline.jpg, gallery.jpg, perf-*.png, benchmark*.csv
 ```
 
 <details>
-<summary><b>Regenerating the demo assets and benchmark</b></summary>
+<summary><b>Tests, demo assets and benchmark</b></summary>
 
 The frames come from the real `ImagePanel`, driven by synthetic mouse events. The recorder clicks each seed in
 `tools/seeds/<photo>.txt` and sweeps the cursor roughly toward the next one with a little wobble, the way a hand
@@ -150,12 +163,13 @@ moves. Cursor snapping (radius 5) pulls it back onto the edge.
 
 ```bash
 mkdir -p out
-javac -encoding UTF-8 -d out src/project/*.java tools/DemoRecorder.java tools/Benchmark.java
+javac -encoding UTF-8 -d out src/project/*.java tools/*.java tests/*.java
+java -Djava.awt.headless=true -cp out PathCorrectnessTest docs/samples/chelsea.png
 java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt rec
 python3 tools/make_gif.py rec/frames docs/assets/demo.gif
 
 java -Xmx6g -Djava.awt.headless=true -cp out Benchmark docs/samples/coffee.png docs/assets/benchmark.csv
-python3 tools/plot_benchmark.py docs/assets/benchmark.csv docs/assets/perf
+python3 tools/plot_benchmark.py docs/assets/benchmark-before.csv docs/assets/benchmark.csv docs/assets/perf
 ```
 
 The recorder stops the boundary-freezing timer so the recording comes out the same every time. Expect one harmless
@@ -164,8 +178,8 @@ The recorder stops the boundary-freezing timer so the recording comes out the sa
 
 ## Limitations and roadmap
 
-- Each click runs a full-image Dijkstra on the UI thread, which takes about 0.4 s per megapixel (see [Performance](#performance)).
-- About 24 bytes of memory per pixel.
+- The path search runs on the UI thread. A single far jump across a large photo can stall it briefly (see [Performance](#performance)).
+- About 25 bytes of memory per pixel.
 - No undo yet: a stray click means starting over.
 - The cut-out is a hard polygon mask, with no feathering or alpha matting.
 - Planned: undo/reset, mask-only export, unit tests for the cost function and path reconstruction.

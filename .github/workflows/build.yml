@@ -21,6 +21,11 @@ jobs:
           java-version: ${{ matrix.java }}
       - name: Compile
         run: mkdir -p out && javac -encoding UTF-8 -Xlint:all -d out src/project/*.java
+      - name: Path correctness (lazy Dijkstra vs reference)
+        run: |
+          javac -encoding UTF-8 -cp out -d out tests/PathCorrectnessTest.java
+          java -Djava.awt.headless=true -cp out PathCorrectnessTest
+          java -Djava.awt.headless=true -cp out PathCorrectnessTest docs/samples/chelsea.png
       - name: Headless smoke test (drive the real panel, close a contour)
         run: |
           javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java
