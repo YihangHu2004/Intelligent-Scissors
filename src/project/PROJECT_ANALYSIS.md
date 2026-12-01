@@ -35,7 +35,8 @@ Primary workflow:
 
 ### 3.2 Dijkstra Shortest Path
 - Treats image pixels as graph vertices with 8-neighborhood connectivity.
-- Uses a priority queue implementation with complexity approximately $O(E \log V)$ per run.
+- Uses a binary min-heap; a complete search costs about $O(E \log V)$.
+- The search is lazy: it settles pixels only until the cursor's pixel is final, and resumes on the next mouse move, so typical cost depends on how far the cursor is from the seed, not on image size.
 - Cost is inversely related to gradient strength so paths naturally align to strong boundaries.
 
 ### 3.3 Cost Function and Relaxation Rule (Report-Aligned)
@@ -58,20 +59,24 @@ $$
 \text{newDist}=\text{dist}[x][y]+\text{cost}
 $$
 
-If `newDist < dist[nx][ny]`, the algorithm updates:
+If the neighbour has not been reached in the current search, or `newDist < dist[j]`, the algorithm updates
+(`i`, `j` are flat pixel indices, `y * width + x`):
 
-- `dist[nx][ny]`
-- `parentX[nx][ny] = x`
-- `parentY[nx][ny] = y`
+- `dist[j] = newDist`
+- `parent[j] = i`
+- pushes `(j, newDist)` onto the frontier heap
 
 This yields both shortest distances and a predecessor tree for path reconstruction.
 
 ### 3.4 Core Runtime Data Structures
 
-- `dist[x][y]`: shortest known distance from active seed.
-- `parentX[x][y]`, `parentY[x][y]`: predecessor coordinates for backtracking.
-- `PriorityQueue<Node>`: frontier sorted by tentative distance.
-- `dirs`: 8-neighbor offsets for graph expansion.
+- `dist[i]`: shortest known distance from the active seed.
+- `parent[i]`: predecessor pixel index for backtracking (`-1` at the seed).
+- `settled[i]`: whether `dist[i]` is final.
+- `stamp[i]`: the search generation that last wrote pixel `i`. A new seed increments the generation instead of
+  clearing the arrays, so entries from older searches count as unvisited.
+- `MinHeap`: frontier of `(index, distance)` pairs in primitive arrays. Stale duplicates are skipped when popped.
+  It is kept between calls so the lazy search can resume.
 
 ## 4. Interaction Features
 - Real-time live-wire feedback while moving the cursor.
@@ -112,8 +117,8 @@ java project.IntelligentScissors
 ```
 
 ## 7. Recommended Improvements
-1. Performance: full-image Dijkstra recomputation can be expensive for large images.
-2. Memory footprint: `dist`, `parentX`, and `parentY` arrays scale with image resolution.
-3. Responsiveness: offload heavy path computation to a background worker thread.
+1. Responsiveness: a single far cursor jump on a large image still searches on the UI thread; a background worker would hide it.
+2. Memory footprint: the per-pixel arrays (about 25 B per pixel in total) scale with image resolution.
+3. Precision/speed: `float` distances would cut memory further.
 4. Project structure: migrate to Maven or Gradle and add automated test coverage.
 
