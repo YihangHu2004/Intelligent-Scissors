@@ -39,4 +39,6 @@ src/*
 !src/project/**
 
 ### Mac OS ###
-.DS_Storesmoke/
+.DS_Store
+smoke/
+out-tools/

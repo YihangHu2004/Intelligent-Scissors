@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Build and launch Intelligent Scissors. Requires a JDK (8 or newer) on PATH.
-#   ./run.sh              compile into out/ and open the image picker
+#   ./run.sh              compile into out/ and open the window (drop or open an image)
 #   ./run.sh photo.png    compile and open photo.png directly
 #   ./run.sh --jar        also package out/IntelligentScissors.jar
 set -e

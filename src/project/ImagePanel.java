@@ -4,14 +4,13 @@ import javax.swing.*;
 import javax.swing.Timer;
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
-import java.io.File;
 import java.util.*;
-import java.awt.Robot;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingDeque;
-import javax.imageio.ImageIO;
 
 /**
  * Core interactive panel for Intelligent Scissors.
@@ -42,14 +41,30 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
     private Point cursor; // Last cursor position over the image, for refreshing the wire after undo.
     private boolean closed = false; // Whether the contour is closed.
     private int snapRadius = 0; // Cursor snapping neighborhood radius.
-    private Robot robot = null; // Optional Robot instance if pointer control is needed.
     private static final int INTERVAL = 200; // Virtual seed update interval (ms).
     private final List<List<Point>> virtualPaths = new ArrayList<>(); // Virtual paths from the active seed.
     private final Timer updateTimer; // Timer that drives virtual path updates.
     private Point virtualSeed; // Current virtual seed for overlap checks.
     private final int overlapThreshold = 40; // Overlap threshold in pixels.
     private final double minDistance = 100.0; // Minimum spacing between virtual paths.
-    private BufferedImage lastExtractedRegion; // Most recent extracted region preview.
+    private BufferedImage lastExtractedRegion; // Cut-out of the closed contour, or null.
+    private Path2D region; // Closed contour as a polygon (image coordinates), or null.
+    // View state.
+    private double scale = 1.0; // Screen pixels per image pixel.
+    private boolean autoSeeding = true; // Freeze stable stretches of the live wire into seeds.
+    private boolean showEdges = false; // Paint the Sobel edge map instead of the photo.
+    private BufferedImage edgeImage; // Built on first use.
+    private double maxGradient = -1; // For normalising edge strength.
+    private boolean cursorInside = false;
+    private boolean nearFirstSeed = false; // Cursor is close enough to the first seed to close.
+    private Runnable onChange; // Notified on the Swing thread whenever visible state changes.
+    private volatile boolean disposed = false;
+
+    // Colours of the overlay.
+    static final Color CONTOUR = new Color(0x2DD4BF);
+    static final Color WIRE = new Color(0xFF8A3D);
+    private static final Color HALO = new Color(0, 0, 0, 150);
+    private static final Color OUTSIDE = new Color(8, 10, 12, 165);
 
     private static Point firstPoint(List<Point> points) {
         return points.get(0);
@@ -59,10 +74,11 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         return points.get(points.size() - 1);
     }
 
-    @SuppressWarnings("deprecation") // getMenuShortcutKeyMask: the non-deprecated variant needs Java 10+
     public ImagePanel(BufferedImage img) {
         this.originalImage = img;
         setPreferredSize(new Dimension(img.getWidth(), img.getHeight()));
+        setOpaque(false);
+        setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
         addMouseListener(this);
         addMouseMotionListener(this);
 
@@ -70,31 +86,6 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         this.gradient = GradientCalculator.computeGradient(originalImage);
         this.wire = new LiveWire(gradient, img.getWidth(), img.getHeight());
         worker.start();
-
-        // Attempt to create a Robot instance; absence is non-fatal.
-        try {
-            robot = new Robot();
-        } catch (Exception e) {
-            robot = null;
-        }
-
-        // Undo and reset, active whenever the window has focus.
-        InputMap keys = getInputMap(WHEN_IN_FOCUSED_WINDOW);
-        int menu = InputEvent.CTRL_MASK;
-        try {
-            menu = Toolkit.getDefaultToolkit().getMenuShortcutKeyMask(); // Cmd on macOS, Ctrl elsewhere
-        } catch (HeadlessException ignored) {
-            // Tests and recording tools run headless; keep Ctrl.
-        }
-        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, menu), "undo");
-        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_BACK_SPACE, 0), "undo");
-        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "reset");
-        getActionMap().put("undo", new AbstractAction() {
-            public void actionPerformed(ActionEvent e) { undo(); }
-        });
-        getActionMap().put("reset", new AbstractAction() {
-            public void actionPerformed(ActionEvent e) { reset(); }
-        });
 
         // Periodically evaluate virtual path overlap and auto-seeding.
         updateTimer = new Timer(INTERVAL,  e-> updateVirtualPath());
@@ -106,11 +97,80 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         this.snapRadius = radius;
     }
 
+    // ---- View and state API for the window ----
+
+    /** Zoom: screen pixels per image pixel. */
+    public void setScale(double s) {
+        scale = s;
+        setPreferredSize(new Dimension((int) Math.ceil(originalImage.getWidth() * s),
+                                       (int) Math.ceil(originalImage.getHeight() * s)));
+        revalidate();
+        repaint();
+    }
+
+    public double getScale() { return scale; }
+
+    public BufferedImage getImage() { return originalImage; }
+
+    public void setAutoSeeding(boolean on) {
+        autoSeeding = on;
+        virtualPaths.clear();
+    }
+
+    public void setShowEdges(boolean on) {
+        showEdges = on;
+        repaint();
+    }
+
+    public boolean isShowEdges() { return showEdges; }
+
+    public void setOnChange(Runnable r) { onChange = r; }
+
+    public int getSeedCount() { return seeds.size(); }
+
+    public boolean isClosed() { return closed; }
+
+    /** The cut-out of the closed contour (transparent outside), or null while open. */
+    public BufferedImage getCutout() { return lastExtractedRegion; }
+
+    /** Last cursor position over the image in image pixels, or null when outside. */
+    public Point getCursorPoint() { return cursorInside ? cursor : null; }
+
+    /** Edge strength at (x, y), scaled to 0..1 by the strongest edge in the image. */
+    public double edgeStrength(int x, int y) {
+        if (maxGradient < 0) {
+            double m = 1e-9;
+            for (double[] col : gradient) for (double v : col) m = Math.max(m, v);
+            maxGradient = m;
+        }
+        return gradient[x][y] / maxGradient;
+    }
+
+    /** True while the background thread is still working on a search. */
+    public boolean isSearching() { return worker.isBusy(); }
+
+    /** Stop the background thread and timer; the panel must not be used afterwards. */
+    public void dispose() {
+        disposed = true;
+        updateTimer.stop();
+        worker.interrupt();
+    }
+
+    private void fireChange() {
+        if (onChange != null) onChange.run();
+    }
+
+    private int closeRadius() {
+        return (int) Math.ceil(Math.max(5.0, 9.0 / scale)); // ~9 screen px, never below 5 image px
+    }
+
     /** Remove the last seed (or reopen a closed contour). Bound to Cmd/Ctrl+Z and Backspace. */
     public void undo() {
         if (seeds.isEmpty()) return;
         if (closed) {
             closed = false;
+            lastExtractedRegion = null;
+            region = null;
             finalPaths.remove(finalPaths.size() - 1);
         } else {
             seeds.remove(seeds.size() - 1);
@@ -120,9 +180,10 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
             dropActiveSeed();
         } else {
             startSeed(lastPoint(seeds));
-            if (cursor != null) requestLiveWire(cursor.x, cursor.y);
+            if (cursor != null && cursorInside) requestLiveWire(cursor.x, cursor.y);
         }
         repaint();
+        fireChange();
     }
 
     /** Clear every seed and segment. Bound to Escape. */
@@ -130,8 +191,11 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         seeds.clear();
         finalPaths.clear();
         closed = false;
+        lastExtractedRegion = null;
+        region = null;
         dropActiveSeed();
         repaint();
+        fireChange();
     }
 
     /**
@@ -185,6 +249,7 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
                     finalPaths.set(index, seg);
                     if (then != null) then.run();
                     repaint();
+                    fireChange();
                 }
             });
         });
@@ -219,19 +284,24 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         worker.requestLive(new LiveRequest(snapX, snapY, seedEpoch));
     }
 
-    // Mouse listener and motion handling.
+    // Mouse listener and motion handling. Event coordinates are screen pixels; divide by the zoom.
+    private int imageX(MouseEvent e) {
+        return Math.max(0, Math.min((int) Math.floor(e.getX() / scale), originalImage.getWidth() - 1));
+    }
+
+    private int imageY(MouseEvent e) {
+        return Math.max(0, Math.min((int) Math.floor(e.getY() / scale), originalImage.getHeight() - 1));
+    }
+
     @Override
     public void mousePressed(MouseEvent e) {
         if (SwingUtilities.isRightMouseButton(e)) {
-            requestStopAndOptionalSave();
+            undo(); // right click takes back the last seed
             return;
         }
 
         if (closed) return;
-        int x = e.getX(), y = e.getY();
-        // Clamp to image bounds.
-        x = Math.max(0, Math.min(x, originalImage.getWidth() - 1));
-        y = Math.max(0, Math.min(y, originalImage.getHeight() - 1));
+        int x = imageX(e), y = imageY(e);
 
         if (seeds.isEmpty()) {
             // Place the first seed.
@@ -241,33 +311,57 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         } else {
             Point firstSeed = firstPoint(seeds);
             // Close contour if click is near the first seed.
-            if (firstSeed.distance(x, y) < 5.0 && seeds.size() > 1) {
+            if (firstSeed.distance(x, y) < closeRadius() && seeds.size() > 1) {
                 closed = true;
+                nearFirstSeed = false;
                 currentPath = new ArrayList<>();
                 queueSegment(lastPoint(seeds), firstSeed, () -> {
                     if (closed) extractRegion();
                 });
                 repaint();
+                fireChange();
                 return;
             }
             // Otherwise add a new manual seed.
             addSeed(new Point(x, y));
         }
         repaint();
+        fireChange();
     }
 
     @Override
     public void mouseMoved(MouseEvent e) {
-        int mx = Math.max(0, Math.min(e.getX(), originalImage.getWidth() - 1));
-        int my = Math.max(0, Math.min(e.getY(), originalImage.getHeight() - 1));
+        int mx = imageX(e), my = imageY(e);
         cursor = new Point(mx, my);
+        cursorInside = true;
+        boolean near = !closed && seeds.size() > 1 && firstPoint(seeds).distance(mx, my) < closeRadius();
+        if (near != nearFirstSeed) {
+            nearFirstSeed = near;
+            repaint();
+        }
+        fireChange();
         if (seeds.isEmpty() || closed) return;
         requestLiveWire(mx, my); // The result arrives on the Swing thread and repaints.
     }
 
+    @Override
+    public void mouseDragged(MouseEvent e) {
+        mouseMoved(e); // keep the wire following while a button is held
+    }
+
+    @Override
+    public void mouseExited(MouseEvent e) {
+        cursorInside = false;
+        nearFirstSeed = false;
+        currentPath = new ArrayList<>(); // results still on their way are dropped, see PathWorker
+        virtualPaths.clear();
+        repaint();
+        fireChange();
+    }
+
     // Periodic virtual path update for automatic seed insertion.
     private void updateVirtualPath() {
-        if (currentPath != null && !currentPath.isEmpty() && !closed) {
+        if (autoSeeding && currentPath != null && !currentPath.isEmpty() && !closed) {
             // The live path is the shortest path from the active seed to its endpoint,
             // so it serves directly as the candidate virtual path.
             virtualSeed = lastPoint(currentPath);
@@ -286,6 +380,8 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
                         Point newSeed = newVirtualPath.get(Math.min(newVirtualPath.size() - 1, overlapCount - 1));
                         if (!seeds.contains(newSeed)) {
                             addSeed(newSeed);
+                            repaint();
+                            fireChange();
                         }
                         break; // Stop after first qualifying overlap.
                     }
@@ -312,62 +408,118 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
     @Override
     public void paintComponent(Graphics g) {
         super.paintComponent(g);
-        // Draw source image.
-        g.drawImage(originalImage, 0, 0, null);
+        Graphics2D g2 = (Graphics2D) g.create();
+        g2.scale(scale, scale);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, scale >= 2
+                ? RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR  // see the pixels when zoomed in
+                : RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.drawImage(showEdges ? edgeImage() : originalImage, 0, 0, null);
 
-        Graphics2D g2 = (Graphics2D) g;
-        // Draw finalized contour segments.
-        g2.setColor(Color.CYAN);
-        g2.setStroke(new BasicStroke(2));
-        for (List<Point> seg : finalPaths) {
-            if (seg.size() < 2) continue;
-            Path2D path = new Path2D.Double();
-            Point start = firstPoint(seg);
-            path.moveTo(start.x + 0.5, start.y + 0.5);
-            for (Point p : seg) {
-                path.lineTo(p.x + 0.5, p.y + 0.5);
-            }
-            g2.draw(path);
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+        float px = (float) (1.0 / scale); // one screen pixel, in image units
+
+        // Dim everything outside a closed contour, so the selection reads at a glance.
+        if (region != null) {
+            Path2D mask = new Path2D.Double(Path2D.WIND_EVEN_ODD);
+            mask.append(new Rectangle2D.Double(0, 0, originalImage.getWidth(), originalImage.getHeight()), false);
+            mask.append(region, false);
+            g2.setColor(OUTSIDE);
+            g2.fill(mask);
         }
-        // Draw live-wire segment.
+
+        // Locked segments: dark halo under a bright line, readable on any background.
+        Path2D locked = new Path2D.Double();
+        for (List<Point> seg : finalPaths) appendPath(locked, seg);
+        stroke(g2, locked, CONTOUR, 2.25f * px, px);
+
+        // Live wire from the active seed to the cursor.
         if (!currentPath.isEmpty()) {
-            g2.setColor(Color.RED);
-            g2.setStroke(new BasicStroke(1));
-            Path2D path = new Path2D.Double();
-            Point start = firstPoint(currentPath);
-            path.moveTo(start.x + 0.5, start.y + 0.5);
-            for (Point p : currentPath) {
-                path.lineTo(p.x + 0.5, p.y + 0.5);
-            }
-            g2.draw(path);
+            Path2D live = new Path2D.Double();
+            appendPath(live, currentPath);
+            stroke(g2, live, WIRE, 1.75f * px, px);
         }
-        // Draw confirmed seed markers.
-        g2.setColor(Color.YELLOW);
-        for (Point seed : seeds) {
-            g2.fillRect(seed.x - 3, seed.y - 3, 7, 7);
+
+        // Seed markers: white dots; the active seed is orange, the first seed grows a ring
+        // when a click would close the contour.
+        for (int i = 0; i < seeds.size(); i++) {
+            Point s = seeds.get(i);
+            boolean active = !closed && i == seeds.size() - 1;
+            dot(g2, s, 4.5 * px, active ? WIRE : Color.WHITE, px);
         }
+        if (nearFirstSeed && !seeds.isEmpty()) {
+            Point f = firstPoint(seeds);
+            double r = 10 * px;
+            Ellipse2D ring = new Ellipse2D.Double(f.x + 0.5 - r, f.y + 0.5 - r, 2 * r, 2 * r);
+            g2.setColor(new Color(CONTOUR.getRed(), CONTOUR.getGreen(), CONTOUR.getBlue(), 60));
+            g2.fill(ring);
+            g2.setStroke(new BasicStroke(2 * px));
+            g2.setColor(CONTOUR);
+            g2.draw(ring);
+        }
+        g2.dispose();
     }
 
-    // Extract selected region and display it in a separate window.
+    private static void appendPath(Path2D path, List<Point> pts) {
+        if (pts.size() < 2) return;
+        Point start = firstPoint(pts);
+        path.moveTo(start.x + 0.5, start.y + 0.5);
+        for (Point p : pts) path.lineTo(p.x + 0.5, p.y + 0.5);
+    }
+
+    private static void stroke(Graphics2D g2, Path2D path, Color color, float width, float px) {
+        g2.setColor(HALO);
+        g2.setStroke(new BasicStroke(width + 2 * px, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(path);
+        g2.setColor(color);
+        g2.setStroke(new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.draw(path);
+    }
+
+    private static void dot(Graphics2D g2, Point p, double r, Color fill, float px) {
+        Ellipse2D d = new Ellipse2D.Double(p.x + 0.5 - r, p.y + 0.5 - r, 2 * r, 2 * r);
+        g2.setColor(fill);
+        g2.fill(d);
+        g2.setColor(HALO);
+        g2.setStroke(new BasicStroke(1.25f * px));
+        g2.draw(d);
+    }
+
+    // Grayscale edge map, brightened with a square root so faint edges stay visible.
+    private BufferedImage edgeImage() {
+        if (edgeImage == null) {
+            int w = originalImage.getWidth(), h = originalImage.getHeight();
+            edgeImage = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            for (int x = 0; x < w; x++)
+                for (int y = 0; y < h; y++) {
+                    int v = (int) Math.round(255 * Math.sqrt(edgeStrength(x, y)));
+                    edgeImage.setRGB(x, y, (v << 16) | (v << 8) | v);
+                }
+        }
+        return edgeImage;
+    }
+
+    // Build the cut-out of the closed contour; the window shows and saves it.
     private void extractRegion() {
         if (finalPaths.isEmpty()) return;
         // Build polygon from finalized contour segments.
-        Path2D region = new Path2D.Double();
+        Path2D poly = new Path2D.Double();
         boolean first = true;
         for (List<Point> seg : finalPaths) {
             for (Point p : seg) {
                 if (first) {
-                    region.moveTo(p.x, p.y);
+                    poly.moveTo(p.x, p.y);
                     first = false;
                 } else {
-                    region.lineTo(p.x, p.y);
+                    poly.lineTo(p.x, p.y);
                 }
             }
         }
-        region.closePath();
+        poly.closePath();
 
         // Compute bounded extraction area.
-        Rectangle bounds = region.getBounds();
+        Rectangle bounds = poly.getBounds();
         int minX = Math.max(0, bounds.x);
         int minY = Math.max(0, bounds.y);
         int maxX = Math.min(originalImage.getWidth() - 1, bounds.x + bounds.width);
@@ -381,7 +533,7 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         for (int yy = 0; yy < h; yy++) {
             for (int xx = 0; xx < w; xx++) {
                 int px = minX + xx, py = minY + yy;
-                if (region.contains(px, py)) {
+                if (poly.contains(px, py)) {
                     extracted.setRGB(xx, yy, originalImage.getRGB(px, py) | 0xFF000000);
                 } else {
                     extracted.setRGB(xx, yy, 0x00000000); // Transparent pixel.
@@ -389,102 +541,16 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
             }
         }
         lastExtractedRegion = extracted;
-
-        // Display extracted region in a new dialog window.
-        SwingUtilities.invokeLater(() -> {
-            JFrame f = new JFrame("Extracted Region");
-            f.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-            f.setLayout(new BorderLayout());
-            JLabel label = new JLabel(new ImageIcon(extracted));
-            f.add(label, BorderLayout.CENTER);
-            f.pack();
-            f.setLocationRelativeTo(this);
-            f.setVisible(true);
-
-            int saveChoice = JOptionPane.showConfirmDialog(
-                    f,
-                    "Save the extracted result as a PNG file?",
-                    "Save Extracted Region",
-                    JOptionPane.YES_NO_OPTION
-            );
-
-            if (saveChoice == JOptionPane.YES_OPTION) {
-                saveExtractedRegion(extracted, f);
-            }
-        });
-    }
-
-    private void requestStopAndOptionalSave() {
-        int choice = JOptionPane.showConfirmDialog(
-                this,
-                "Stop the application now?\nChoose Yes to save extracted result before exit.",
-                "Stop Application",
-                JOptionPane.YES_NO_CANCEL_OPTION
-        );
-
-        if (choice == JOptionPane.CANCEL_OPTION || choice == JOptionPane.CLOSED_OPTION) {
-            return;
-        }
-
-        if (choice == JOptionPane.YES_OPTION) {
-            if (lastExtractedRegion == null) {
-                int proceed = JOptionPane.showConfirmDialog(
-                        this,
-                        "No extracted result is currently available. Exit without saving?",
-                        "No Result Available",
-                        JOptionPane.YES_NO_OPTION
-                );
-                if (proceed != JOptionPane.YES_OPTION) {
-                    return;
-                }
-            } else {
-                boolean saved = saveExtractedRegion(lastExtractedRegion, this);
-                if (!saved) {
-                    return;
-                }
-            }
-        }
-
-        System.exit(0);
-    }
-
-    private boolean saveExtractedRegion(BufferedImage extracted, Component parent) {
-        JFileChooser chooser = new JFileChooser();
-        chooser.setDialogTitle("Save Extracted Region");
-        chooser.setSelectedFile(new File("extracted_region.png"));
-        int result = chooser.showSaveDialog(parent);
-
-        if (result != JFileChooser.APPROVE_OPTION) {
-            return false;
-        }
-
-        File outFile = chooser.getSelectedFile();
-        String name = outFile.getName().toLowerCase(Locale.ROOT);
-        if (!name.endsWith(".png")) {
-            outFile = new File(outFile.getParentFile(), outFile.getName() + ".png");
-        }
-
-        try {
-            ImageIO.write(extracted, "png", outFile);
-            JOptionPane.showMessageDialog(parent, "Saved to: " + outFile.getAbsolutePath());
-            return true;
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(
-                    parent,
-                    "Failed to save image: " + ex.getMessage(),
-                    "Save Error",
-                    JOptionPane.ERROR_MESSAGE
-            );
-            return false;
-        }
+        // The mask is drawn through pixel centres, like the contour.
+        Path2D shown = new Path2D.Double(poly);
+        shown.transform(java.awt.geom.AffineTransform.getTranslateInstance(0.5, 0.5));
+        region = shown;
     }
 
     // Unused listener callbacks.
     public void mouseReleased(MouseEvent e) {}
     public void mouseClicked(MouseEvent e) {}
     public void mouseEntered(MouseEvent e) {}
-    public void mouseExited(MouseEvent e) {}
-    public void mouseDragged(MouseEvent e) {}
 
     // Marks a finalPaths entry whose path the worker has not delivered yet.
     private static final class Pending extends ArrayList<Point> { }
@@ -531,6 +597,12 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
             activeEpoch = epoch;
         }
 
+        boolean isBusy() {
+            synchronized (lock) {
+                return !idle;
+            }
+        }
+
         void awaitIdle() throws InterruptedException {
             synchronized (lock) {
                 while (!idle) lock.wait();
@@ -539,7 +611,7 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
 
         @Override
         public void run() {
-            while (true) {
+            while (!disposed) {
                 Runnable job = jobs.poll();
                 if (job != null) {
                     job.run();
@@ -550,12 +622,12 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
                     answered = r;
                     if (r.epoch != activeEpoch) continue; // seed changed since; a newer request will come
                     // Pause as soon as anything newer is waiting; progress is kept for the retry.
-                    List<Point> path = wire.pathOrNull(r.x, r.y, () -> live != r || !jobs.isEmpty());
+                    List<Point> path = wire.pathOrNull(r.x, r.y, () -> live != r || !jobs.isEmpty() || disposed);
                     // Pre-empted. Every queued job changes the seed or closes the contour, so r is
                     // stale either way; the progress made still speeds up the next request.
                     if (path == null) continue;
                     SwingUtilities.invokeLater(() -> {
-                        if (r.epoch == seedEpoch && !closed) {
+                        if (r.epoch == seedEpoch && !closed && cursorInside) {
                             currentPath = path;
                             repaint();
                         }

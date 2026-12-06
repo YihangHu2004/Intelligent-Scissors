@@ -35,6 +35,8 @@ jobs:
           javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java
           java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt smoke 2>/dev/null
           test -s smoke/cutout.png
+      - name: Compile the window screenshot tool (it needs a display, so it isn't run here)
+        run: mkdir -p out-tools && javac -encoding UTF-8 -cp out -d out-tools tools/AppScreenshot.java
       - name: Package jar
         run: jar cfe IntelligentScissors.jar project.IntelligentScissors -C out project
       - uses: actions/upload-artifact@v4

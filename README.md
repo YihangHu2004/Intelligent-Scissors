@@ -20,6 +20,10 @@ You drop a seed on an object's edge and move the mouse. The path from the seed t
 cheapest route through the image, and cheap means *along strong edges*, so the wire hugs the boundary
 by itself. Click to lock a segment and keep going. Close the loop and you get the object as a transparent PNG.
 
+<p align="center">
+  <img src="docs/assets/app.jpg" width="820" alt="The app window in dark mode: a toolbar with undo, reset, zoom, Open and Save cut-out; the espresso photo zoomed to 163% with a teal contour and white seed dots around the cup and saucer, the background dimmed outside it; a sidebar showing Closed with 15 seeds, cursor snap, auto-seeding and edge-map switches, and a cut-out preview on a checkerboard with a Save as PNG button">
+</p>
+
 ## Quick start
 
 Requires a JDK 8 or newer. No build tool, no libraries.
@@ -27,7 +31,7 @@ Requires a JDK 8 or newer. No build tool, no libraries.
 ```bash
 git clone https://github.com/YihangHu2004/Intelligent-Scissors.git
 cd Intelligent-Scissors
-./run.sh                          # compiles into out/ and opens the image picker
+./run.sh                          # compiles into out/ and opens the window (drop an image or pick a sample)
 ./run.sh docs/samples/coffee.png  # or open a photo directly
 ```
 
@@ -134,26 +138,32 @@ the search state and the event thread only posts requests and receives paths:
 | Feature | What it does | Knob |
 |---|---|---|
 | **Cursor snapping** | The target jumps to the strongest edge pixel within a radius of the cursor, so you don't need to aim precisely | slider, `0`–`10` px (`0` = off) |
-| **Boundary freezing** | Every 200 ms the live wire is sampled. When a new sample shares ≥ 40 pixels with an earlier one that is > 100 px away, the shared part is promoted to a seed automatically | `INTERVAL`, `overlapThreshold`, `minDistance` in `ImagePanel` |
-| **Stop dialog** | Right-click → *Yes* saves the last cut-out and exits, *No* exits, *Cancel* resumes | |
+| **Boundary freezing** (*Auto-seeding*) | Every 200 ms the live wire is sampled. When a new sample shares ≥ 40 pixels with an earlier one that is > 100 px away, the shared part is promoted to a seed automatically | sidebar switch; `INTERVAL`, `overlapThreshold`, `minDistance` in `ImagePanel` |
+| **Edge map** | Shows the Sobel edge strength the wire is following, handy for seeing why it took a route | sidebar switch, or **E** |
 
 ## Controls
 
 | Action | Effect |
 |---|---|
+| Open, drag-and-drop, or a sample on the start screen | Load an image (PNG, JPEG, GIF, BMP); **⌘O / Ctrl+O** |
 | Left click | Place the first seed, or lock the current segment |
-| **⌘Z / Ctrl+Z, Backspace**, or *Undo* | Remove the last seed and its segment; on a closed contour, reopen it |
+| Move mouse | Preview the live wire (orange) from the last seed |
+| Click the first seed (it grows a ring when you're close enough) | Close the contour; the outside dims and the cut-out appears in the sidebar |
+| *Save cut-out*, **⌘S / Ctrl+S** | Save the cut-out as a transparent PNG |
+| **⌘Z / Ctrl+Z, Backspace**, right click, or *Undo* | Remove the last seed and its segment; on a closed contour, reopen it |
 | **Esc**, or *Reset* | Clear the whole contour |
-| Move mouse | Preview the live wire (red) from the last seed |
-| Click within 5 px of the first seed | Close the contour, preview the cut-out, offer to save it as PNG |
-| Slider | Cursor snap radius |
-| Right click | Stop dialog |
+| **⌘ / Ctrl + scroll**, **⌘+ / ⌘−**, toolbar | Zoom around the cursor; **⌘0** fits the window, **⌘1** is actual size |
+| **E** | Toggle the edge map |
+
+The status bar shows the pixel under the cursor, its edge strength, and when the background search is still working.
 
 ## Project layout
 
 ```text
 src/project/
-  IntelligentScissors.java   entry point: image picker, window, snap slider
+  IntelligentScissors.java   entry point
+  MainWindow.java            toolbar, zoomable canvas, sidebar, status bar, open/save, drag-and-drop, shortcuts
+  Theme.java                 dark theme: colours, line icons, flat buttons, switches, slider and scroll bars
   ImagePanel.java            interaction, undo, background search thread, rendering, boundary freezing, extraction
   LiveWire.java              lazy Dijkstra over the pixel graph (flat arrays, primitive heap)
   PROJECT_ANALYSIS.md        longer technical write-up
@@ -163,11 +173,12 @@ tests/
   AsyncUndoTest.java         background search, responsiveness, undo/reset, random-input fuzz (run by CI)
 tools/
   DemoRecorder.java          drives the real ImagePanel headlessly; produces the demo assets and the CI smoke test
+  AppScreenshot.java         renders the real window mid-session to docs/assets/app.jpg (needs a display)
   Benchmark.java             timing and memory across image sizes -> CSV (works on old versions too)
   seeds/*.txt                seed points used for each sample photo
   make_gif.py, plot_benchmark.py   GIF assembly and chart (Python + Pillow / matplotlib)
 docs/samples/                sample photos (scikit-image data, CC0 / public domain)
-docs/assets/                 demo.gif, pipeline.jpg, gallery.jpg, perf-*.png, benchmark*.csv
+docs/assets/                 app.jpg, demo.gif, pipeline.jpg, gallery.jpg, perf-*.png, benchmark*.csv
 ```
 
 <details>
@@ -184,13 +195,13 @@ java -Djava.awt.headless=true -cp out PathCorrectnessTest docs/samples/chelsea.p
 java -Djava.awt.headless=true -cp out AsyncUndoTest
 java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt rec
 python3 tools/make_gif.py rec/frames docs/assets/demo.gif
+java -cp out project.AppScreenshot docs/samples/coffee.png tools/seeds/coffee.txt app.png   # then scale to app.jpg
 
 java -Xmx6g -Djava.awt.headless=true -cp out Benchmark docs/samples/coffee.png docs/assets/benchmark.csv
 python3 tools/plot_benchmark.py docs/assets/benchmark-before.csv docs/assets/benchmark.csv docs/assets/perf
 ```
 
-The recorder stops the boundary-freezing timer so the recording comes out the same every time. Expect one harmless
-`HeadlessException` from the cut-out preview window.
+The recorder stops the boundary-freezing timer so the recording comes out the same every time.
 </details>
 
 ## Limitations and roadmap

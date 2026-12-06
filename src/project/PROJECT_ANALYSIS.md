@@ -14,7 +14,7 @@ Primary workflow:
 
 ### 2.1 `IntelligentScissors`
 - Application entry point.
-- Handles file selection, image loading, and main window initialization.
+- Sets macOS window properties and starts `MainWindow`, which handles opening images (dialog, drag-and-drop, samples), zoom, the sidebar and saving.
 - Creates and hosts the `ImagePanel`.
 
 ### 2.2 `GradientCalculator`
