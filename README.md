@@ -27,7 +27,8 @@ Requires a JDK 8 or newer. No build tool, no libraries.
 ```bash
 git clone https://github.com/YihangHu2004/Intelligent-Scissors.git
 cd Intelligent-Scissors
-./run.sh            # compiles into out/ and opens the image picker
+./run.sh                          # compiles into out/ and opens the image picker
+./run.sh docs/samples/coffee.png  # or open a photo directly
 ```
 
 On Windows, or without the script:
@@ -35,7 +36,7 @@ On Windows, or without the script:
 ```bash
 mkdir out
 javac -encoding UTF-8 -d out src/project/*.java
-java -cp out project.IntelligentScissors
+java -cp out project.IntelligentScissors [photo.png]
 ```
 
 `./run.sh --jar` builds a double-clickable `out/IntelligentScissors.jar`. CI also uploads one on every push.

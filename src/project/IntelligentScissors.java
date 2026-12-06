@@ -17,14 +17,19 @@ import javax.imageio.ImageIO;
 public class IntelligentScissors {
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
-            // Open a file chooser to select the input image.
-            JFileChooser fileChooser = new JFileChooser();
-            fileChooser.setDialogTitle("Select Image");
-            int ret = fileChooser.showOpenDialog(null);
-            if (ret != JFileChooser.APPROVE_OPTION) {
-                System.exit(0); // Exit if no file is selected.
+            // Use the image given on the command line, or ask for one.
+            File file;
+            if (args.length > 0) {
+                file = new File(args[0]);
+            } else {
+                JFileChooser fileChooser = new JFileChooser();
+                fileChooser.setDialogTitle("Select Image");
+                int ret = fileChooser.showOpenDialog(null);
+                if (ret != JFileChooser.APPROVE_OPTION) {
+                    System.exit(0); // Exit if no file is selected.
+                }
+                file = fileChooser.getSelectedFile();
             }
-            File file = fileChooser.getSelectedFile();
             BufferedImage image = null;
             try {
                 image = ImageIO.read(file); // Read selected image file.
