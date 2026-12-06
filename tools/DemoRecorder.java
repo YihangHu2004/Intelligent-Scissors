@@ -128,10 +128,12 @@ public class DemoRecorder {
 
     private static void click(ImagePanel p, Point pt) throws Exception {
         SwingUtilities.invokeAndWait(() -> p.mousePressed(new MouseEvent(p, MouseEvent.MOUSE_PRESSED, 0, 0, pt.x, pt.y, 1, false, MouseEvent.BUTTON1)));
+        p.awaitIdle(); // searches run on a background thread; wait for the result before rendering
     }
 
     private static void move(ImagePanel p, Point pt) throws Exception {
         SwingUtilities.invokeAndWait(() -> p.mouseMoved(new MouseEvent(p, MouseEvent.MOUSE_MOVED, 0, 0, pt.x, pt.y, 0, false)));
+        p.awaitIdle(); // searches run on a background thread; wait for the result before rendering
     }
 
     private static void save(ImagePanel p, Point cursor, File dir, int repeat) throws Exception {

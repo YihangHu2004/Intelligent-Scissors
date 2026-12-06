@@ -55,10 +55,26 @@ public class IntelligentScissors {
                 imgPanel.setSnapRadius(radius); // Apply snapping radius to panel.
             });
 
+            // Undo / reset buttons (also Cmd/Ctrl+Z or Backspace, and Escape).
+            String undoKey = System.getProperty("os.name", "").startsWith("Mac") ? "\u2318Z" : "Ctrl+Z";
+            JButton undo = new JButton("Undo (" + undoKey + ")");
+            JButton reset = new JButton("Reset (Esc)");
+            undo.setFocusable(false); // keep keyboard shortcuts with the window
+            reset.setFocusable(false);
+            undo.addActionListener(event -> imgPanel.undo());
+            reset.addActionListener(event -> imgPanel.reset());
+            JPanel buttons = new JPanel(new GridLayout(2, 1, 0, 4));
+            buttons.add(undo);
+            buttons.add(reset);
+
+            JPanel controls = new JPanel(new BorderLayout(8, 0));
+            controls.add(snapSlider, BorderLayout.CENTER);
+            controls.add(buttons, BorderLayout.EAST);
+
             // Layout configuration.
             frame.setLayout(new BorderLayout());
             frame.add(imgPanel, BorderLayout.CENTER); // Main drawing area.
-            frame.add(snapSlider, BorderLayout.SOUTH); // Control strip.
+            frame.add(controls, BorderLayout.SOUTH); // Control strip.
 
             // Finalize and display.
             frame.pack();

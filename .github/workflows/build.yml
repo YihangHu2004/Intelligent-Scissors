@@ -26,6 +26,10 @@ jobs:
           javac -encoding UTF-8 -cp out -d out tests/PathCorrectnessTest.java
           java -Djava.awt.headless=true -cp out PathCorrectnessTest
           java -Djava.awt.headless=true -cp out PathCorrectnessTest docs/samples/chelsea.png
+      - name: Background search and undo
+        run: |
+          javac -encoding UTF-8 -cp out -d out tests/AsyncUndoTest.java
+          java -Djava.awt.headless=true -cp out AsyncUndoTest 2>/dev/null
       - name: Headless smoke test (drive the real panel, close a contour)
         run: |
           javac -encoding UTF-8 -cp out -d out tools/DemoRecorder.java

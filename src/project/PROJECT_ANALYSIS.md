@@ -70,6 +70,10 @@ This yields both shortest distances and a predecessor tree for path reconstructi
 
 ### 3.4 Core Runtime Data Structures
 
+These live in `LiveWire`, which is confined to one background thread (`ImagePanel.PathWorker`). The Swing
+thread queues seed changes and segment requests in order, posts the latest cursor target ("latest wins"), and
+accepts a finished path only if it still belongs to the current seed.
+
 - `dist[i]`: shortest known distance from the active seed.
 - `parent[i]`: predecessor pixel index for backtracking (`-1` at the seed).
 - `settled[i]`: whether `dist[i]` is final.
@@ -79,7 +83,8 @@ This yields both shortest distances and a predecessor tree for path reconstructi
   It is kept between calls so the lazy search can resume.
 
 ## 4. Interaction Features
-- Real-time live-wire feedback while moving the cursor.
+- Real-time live-wire feedback while moving the cursor, computed off the UI thread.
+- Undo (Cmd/Ctrl+Z, Backspace) removes the last seed or reopens a closed contour; Escape resets.
 - Snap radius to bias cursor targets toward stronger local edges.
 - Automatic virtual seeds based on overlap and distance thresholds to reduce repetitive clicks.
 
@@ -117,8 +122,9 @@ java project.IntelligentScissors
 ```
 
 ## 7. Recommended Improvements
-1. Responsiveness: a single far cursor jump on a large image still searches on the UI thread; a background worker would hide it.
+1. Latency: a far cursor jump on a large image no longer freezes the window, but the wire can take up to about a
+   second to appear. A coarse-to-fine search could show an approximate path sooner.
 2. Memory footprint: the per-pixel arrays (about 25 B per pixel in total) scale with image resolution.
 3. Precision/speed: `float` distances would cut memory further.
-4. Project structure: migrate to Maven or Gradle and add automated test coverage.
+4. Project structure: migrate to Maven or Gradle (the tests in `tests/` run as plain `java` programs in CI).
 

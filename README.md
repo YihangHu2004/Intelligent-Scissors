@@ -53,7 +53,8 @@ java -cp out project.IntelligentScissors
 3. **Live wire.** Each seed starts a Dijkstra search, but a *lazy* one: it settles pixels in order of distance
    only until the pixel under the cursor is final, then pauses. The next mouse move resumes it. Since Dijkstra settles
    pixels in distance order, the result is exactly as short as a full pass. The path itself is the chain of parent
-   pointers walked back from the cursor (middle).
+   pointers walked back from the cursor (middle). The search runs on a background thread, so the window stays
+   responsive however far the cursor reaches.
 4. **Cut-out.** The locked segments form a closed polygon. Pixels inside it are copied into an ARGB image
    and everything else is transparent (right).
 
@@ -114,8 +115,18 @@ What changed and why:
   doesn't clear millions of entries.
 - **Memory is unchanged at about 25 bytes per pixel** (8 B gradient + 8 B distance + 4 B parent + 4 B generation + 1 B settled flag).
 
-Still open: the search still runs on the UI thread, so reaching far across a 4 MP photo in one jump can freeze
-the window for a few hundred ms (worst case about 1.1 s).
+### Off the UI thread
+
+The numbers above are search times. They used to be freeze times too, because the search ran on Swing's event
+thread: a far jump across a 4 MP photo locked the window for up to about 1.1 s. Now one background thread owns
+the search state and the event thread only posts requests and receives paths:
+
+- **Latest cursor wins.** If the mouse moves on while a search runs, that search pauses as soon as the new
+  position is queued and keeps its progress, so the next request starts where it left off.
+- **Clicks and undo are ordered.** Locking a segment and changing seed go through a FIFO queue. Every result is
+  tagged with the seed it belongs to, and the panel drops anything that arrives after that seed was undone.
+- **Measured** (`tests/AsyncUndoTest.java`, 4 MP noise image, cursor jumps to the far corner): the mouse handler
+  returns in **0.3 ms**; the path arrives about 0.5 s later while the window keeps repainting.
 
 ### Interaction extras
 
@@ -130,6 +141,8 @@ the window for a few hundred ms (worst case about 1.1 s).
 | Action | Effect |
 |---|---|
 | Left click | Place the first seed, or lock the current segment |
+| **⌘Z / Ctrl+Z, Backspace**, or *Undo* | Remove the last seed and its segment; on a closed contour, reopen it |
+| **Esc**, or *Reset* | Clear the whole contour |
 | Move mouse | Preview the live wire (red) from the last seed |
 | Click within 5 px of the first seed | Close the contour, preview the cut-out, offer to save it as PNG |
 | Slider | Cursor snap radius |
@@ -140,11 +153,13 @@ the window for a few hundred ms (worst case about 1.1 s).
 ```text
 src/project/
   IntelligentScissors.java   entry point: image picker, window, snap slider
-  ImagePanel.java            interaction, Dijkstra, rendering, boundary freezing, extraction
+  ImagePanel.java            interaction, undo, background search thread, rendering, boundary freezing, extraction
+  LiveWire.java              lazy Dijkstra over the pixel graph (flat arrays, primitive heap)
+  PROJECT_ANALYSIS.md        longer technical write-up
   GradientCalculator.java    Sobel gradient magnitude
 tests/
   PathCorrectnessTest.java   live-wire paths vs. a textbook Dijkstra (run by CI)
-  PROJECT_ANALYSIS.md        longer technical write-up
+  AsyncUndoTest.java         background search, responsiveness, undo/reset, random-input fuzz (run by CI)
 tools/
   DemoRecorder.java          drives the real ImagePanel headlessly; produces the demo assets and the CI smoke test
   Benchmark.java             timing and memory across image sizes -> CSV (works on old versions too)
@@ -165,6 +180,7 @@ moves. Cursor snapping (radius 5) pulls it back onto the edge.
 mkdir -p out
 javac -encoding UTF-8 -d out src/project/*.java tools/*.java tests/*.java
 java -Djava.awt.headless=true -cp out PathCorrectnessTest docs/samples/chelsea.png
+java -Djava.awt.headless=true -cp out AsyncUndoTest
 java -Djava.awt.headless=true -cp out DemoRecorder docs/samples/coffee.png tools/seeds/coffee.txt rec
 python3 tools/make_gif.py rec/frames docs/assets/demo.gif
 
@@ -178,11 +194,11 @@ The recorder stops the boundary-freezing timer so the recording comes out the sa
 
 ## Limitations and roadmap
 
-- The path search runs on the UI thread. A single far jump across a large photo can stall it briefly (see [Performance](#performance)).
 - About 25 bytes of memory per pixel.
-- No undo yet: a stray click means starting over.
 - The cut-out is a hard polygon mask, with no feathering or alpha matting.
-- Planned: undo/reset, mask-only export, unit tests for the cost function and path reconstruction.
+- A far jump on a large photo no longer freezes the window, but the wire still takes up to about a second to
+  catch up (see [Off the UI thread](#off-the-ui-thread)).
+- Planned: redo, mask-only export, unit tests for the cost function.
 
 ## License
 

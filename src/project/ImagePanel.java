@@ -10,6 +10,7 @@ import java.io.File;
 import java.util.*;
 import java.awt.Robot;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingDeque;
 import javax.imageio.ImageIO;
 
 /**
@@ -18,29 +19,32 @@ import javax.imageio.ImageIO;
  * This component renders the source image, computes live-wire paths using
  * Dijkstra shortest-path search, and handles both manual and automatic seed
  * placement behavior.
+ *
+ * Threading: all path searches run on one background "live-wire" thread that owns
+ * the {@link LiveWire} search state. The Swing thread only queues requests and
+ * receives finished paths, so the window never freezes, even when a single mouse
+ * move needs a search across a large photo. Cursor requests are coalesced: if the
+ * mouse moves on while a search is running, that search pauses (keeping its
+ * progress) and the newest position is served instead.
  */
 public class ImagePanel extends JPanel implements MouseListener, MouseMotionListener {
     private final BufferedImage originalImage; // Source image.
     private final double[][] gradient; // Edge strength map.
-    private final int width, height; // Image size; pixel (x, y) has index y * width + x.
-    // Shortest-path state for the active seed. Arrays are allocated once and reused:
-    // a pixel's entries are only valid when stamp[i] == generation, so starting a new
-    // seed is O(1) instead of clearing every array.
-    private final double[] dist; // Best known distance from the active seed.
-    private final int[] parent; // Predecessor index, for path backtracking.
-    private final int[] stamp; // Generation in which dist/parent were last written.
-    private final boolean[] settled; // Final distance known (valid when stamp matches).
-    private int generation = 0;
-    private int seedIndex = -1;
-    private final MinHeap frontier = new MinHeap(); // Dijkstra frontier, kept between calls.
+    private final LiveWire wire; // Shortest-path search; touched only by the worker thread.
+    private final PathWorker worker = new PathWorker();
+    // Everything below is owned by the Swing event thread.
+    private int seedEpoch = 0; // Bumped whenever the active seed changes; stale results are dropped.
     private final List<Point> seeds = new ArrayList<>(); // User-confirmed seed points.
-    private final List<List<Point>> finalPaths = new ArrayList<>(); // Confirmed contour segments.
+    // finalPaths.get(i) runs from seeds.get(i) to seeds.get(i + 1); once closed, the last
+    // entry runs from the last seed back to the first. A Pending entry is still being computed.
+    private final List<List<Point>> finalPaths = new ArrayList<>();
     private List<Point> currentPath = new ArrayList<>(); // Live path from seed to cursor.
+    private Point cursor; // Last cursor position over the image, for refreshing the wire after undo.
     private boolean closed = false; // Whether the contour is closed.
     private int snapRadius = 0; // Cursor snapping neighborhood radius.
     private Robot robot = null; // Optional Robot instance if pointer control is needed.
     private static final int INTERVAL = 200; // Virtual seed update interval (ms).
-    private final List<List<Point>> virtualPaths = new ArrayList<>(); // Historical virtual paths.
+    private final List<List<Point>> virtualPaths = new ArrayList<>(); // Virtual paths from the active seed.
     private final Timer updateTimer; // Timer that drives virtual path updates.
     private Point virtualSeed; // Current virtual seed for overlap checks.
     private final int overlapThreshold = 40; // Overlap threshold in pixels.
@@ -55,21 +59,17 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         return points.get(points.size() - 1);
     }
 
+    @SuppressWarnings("deprecation") // getMenuShortcutKeyMask: the non-deprecated variant needs Java 10+
     public ImagePanel(BufferedImage img) {
         this.originalImage = img;
-        this.width = img.getWidth();
-        this.height = img.getHeight();
-        int n = width * height;
-        this.dist = new double[n];
-        this.parent = new int[n];
-        this.stamp = new int[n];
-        this.settled = new boolean[n];
         setPreferredSize(new Dimension(img.getWidth(), img.getHeight()));
         addMouseListener(this);
         addMouseMotionListener(this);
 
         // Precompute edge strength map.
         this.gradient = GradientCalculator.computeGradient(originalImage);
+        this.wire = new LiveWire(gradient, img.getWidth(), img.getHeight());
+        worker.start();
 
         // Attempt to create a Robot instance; absence is non-fatal.
         try {
@@ -77,6 +77,24 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         } catch (Exception e) {
             robot = null;
         }
+
+        // Undo and reset, active whenever the window has focus.
+        InputMap keys = getInputMap(WHEN_IN_FOCUSED_WINDOW);
+        int menu = InputEvent.CTRL_MASK;
+        try {
+            menu = Toolkit.getDefaultToolkit().getMenuShortcutKeyMask(); // Cmd on macOS, Ctrl elsewhere
+        } catch (HeadlessException ignored) {
+            // Tests and recording tools run headless; keep Ctrl.
+        }
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, menu), "undo");
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_BACK_SPACE, 0), "undo");
+        keys.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "reset");
+        getActionMap().put("undo", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { undo(); }
+        });
+        getActionMap().put("reset", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) { reset(); }
+        });
 
         // Periodically evaluate virtual path overlap and auto-seeding.
         updateTimer = new Timer(INTERVAL,  e-> updateVirtualPath());
@@ -88,97 +106,117 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
         this.snapRadius = radius;
     }
 
-    // Start a new shortest-path tree at (sx, sy).
-    //
-    // The search is lazy: nothing is expanded here. buildPath() settles pixels in
-    // Dijkstra order only until the requested target is final, and the frontier is
-    // kept, so later requests continue where the last one stopped. A click is O(1),
-    // and a mouse move only pays for the pixels closer to the seed than the cursor
-    // that have not been settled yet. Paths are identical in cost to a full
-    // Dijkstra pass, because Dijkstra settles pixels in order of distance.
+    /** Remove the last seed (or reopen a closed contour). Bound to Cmd/Ctrl+Z and Backspace. */
+    public void undo() {
+        if (seeds.isEmpty()) return;
+        if (closed) {
+            closed = false;
+            finalPaths.remove(finalPaths.size() - 1);
+        } else {
+            seeds.remove(seeds.size() - 1);
+            if (!finalPaths.isEmpty()) finalPaths.remove(finalPaths.size() - 1);
+        }
+        if (seeds.isEmpty()) {
+            dropActiveSeed();
+        } else {
+            startSeed(lastPoint(seeds));
+            if (cursor != null) requestLiveWire(cursor.x, cursor.y);
+        }
+        repaint();
+    }
+
+    /** Clear every seed and segment. Bound to Escape. */
+    public void reset() {
+        seeds.clear();
+        finalPaths.clear();
+        closed = false;
+        dropActiveSeed();
+        repaint();
+    }
+
+    /**
+     * Block until every queued search has finished and its result has reached the
+     * Swing thread. For tests and recording tools; never call it on the Swing thread.
+     */
+    public void awaitIdle() throws Exception {
+        worker.awaitIdle();
+        SwingUtilities.invokeAndWait(() -> { });
+    }
+
+    // Synchronous hooks for tests/PathCorrectnessTest and tools/Benchmark (via reflection).
+    // They drive the search on the calling thread, so use them only while no mouse input
+    // is being processed.
     private void computePathsFromSeed(int sx, int sy) {
-        generation++;
-        if (generation == Integer.MAX_VALUE) { // practically never; keeps stamps unambiguous
-            Arrays.fill(stamp, 0);
-            generation = 1;
-        }
-        frontier.clear();
-        seedIndex = sy * width + sx;
-        stamp[seedIndex] = generation;
-        dist[seedIndex] = 0.0;
-        parent[seedIndex] = -1;
-        settled[seedIndex] = false;
-        frontier.push(seedIndex, 0.0);
+        wire.reset(sx, sy);
     }
 
-    // Expand the frontier until pixel `target` has its final distance.
-    private void settleUpTo(int target) {
-        if (stamp[target] == generation && settled[target]) return;
-        final double diagCost = Math.sqrt(2);
-        while (!frontier.isEmpty()) {
-            double d = frontier.peekKey();
-            int i = frontier.pop();
-            if (settled[i] || d > dist[i]) continue; // stale heap entry (same generation by construction)
-            settled[i] = true;
-
-            int x = i % width, y = i / width;
-            double gradP = gradient[x][y];
-            for (int dy = -1; dy <= 1; dy++) {
-                int ny = y + dy;
-                if (ny < 0 || ny >= height) continue;
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    int nx = x + dx;
-                    if (nx < 0 || nx >= width) continue;
-                    int j = ny * width + nx;
-                    boolean fresh = stamp[j] != generation;
-                    if (!fresh && settled[j]) continue;
-
-                    // Edge cost: cheap across strong gradients, sqrt(2) longer on diagonals.
-                    double weight = 1.0 / (1.0 + (gradP + gradient[nx][ny]) * 0.5);
-                    double nd = d + ((dx != 0 && dy != 0) ? weight * diagCost : weight);
-                    if (fresh || nd < dist[j]) {
-                        stamp[j] = generation;
-                        settled[j] = false;
-                        dist[j] = nd;
-                        parent[j] = i;
-                        frontier.push(j, nd);
-                    }
-                }
-            }
-            if (i == target) return;
-        }
-    }
-
-    // Reconstruct the shortest path from the active seed to (tx, ty).
     private List<Point> buildPath(int tx, int ty) {
-        int target = ty * width + tx;
-        settleUpTo(target);
-        LinkedList<Point> path = new LinkedList<>();
-        for (int i = target; i != -1; i = parent[i]) {
-            path.addFirst(new Point(i % width, i / width)); // Prepend to preserve forward order.
-        }
-        return path;
+        return wire.path(tx, ty);
+    }
+
+    // Make `seed` the source of the live wire (search restarts lazily, O(1)).
+    private void startSeed(Point seed) {
+        int epoch = ++seedEpoch;
+        currentPath = new ArrayList<>();
+        virtualPaths.clear();
+        worker.submit(() -> worker.activate(seed, epoch));
+    }
+
+    private void dropActiveSeed() {
+        seedEpoch++;
+        currentPath = new ArrayList<>();
+        virtualPaths.clear();
+    }
+
+    // Queue the segment from the active seed (`from`) to `to` as finalPaths entry `index`,
+    // shown as Pending until the worker delivers it. `then` runs once it is in place.
+    private void queueSegment(Point from, Point to, Runnable then) {
+        Pending placeholder = new Pending();
+        int index = finalPaths.size();
+        finalPaths.add(placeholder);
+        worker.submit(() -> {
+            List<Point> seg = wire.path(to.x, to.y);
+            if (seg.isEmpty() || !firstPoint(seg).equals(from)) {
+                seg.add(0, from); // Fallback: make sure the segment starts at its seed.
+            }
+            SwingUtilities.invokeLater(() -> {
+                // Undo may have removed (or replaced) this entry in the meantime.
+                if (index < finalPaths.size() && finalPaths.get(index) == placeholder) {
+                    finalPaths.set(index, seg);
+                    if (then != null) then.run();
+                    repaint();
+                }
+            });
+        });
     }
 
     // Add a new seed point (manual click or virtual insertion).
     private void addSeed(Point newSeed) {
-        // Build a finalized segment from previous seed to new seed.
         if (!seeds.isEmpty()) {
-            Point lastSeed = lastPoint(seeds);
-            List<Point> seg = buildPath(newSeed.x, newSeed.y);
-            // Ensure segment starts at the previous seed.
-            if (!seg.isEmpty() && firstPoint(seg).equals(lastSeed)) {
-                finalPaths.add(seg);
-            } else {
-                // Fallback: prepend previous seed if reconstruction start differs.
-                seg.add(0, lastSeed);
-                finalPaths.add(seg);
+            queueSegment(lastPoint(seeds), newSeed, null);
+        }
+        seeds.add(newSeed);
+        startSeed(newSeed);
+    }
+
+    // Ask the worker for the live wire to the cursor, snapped to the strongest nearby edge.
+    private void requestLiveWire(int mx, int my) {
+        int snapX = mx, snapY = my;
+        if (snapRadius > 0) {
+            double bestGrad = gradient[mx][my];
+            for (int dy = -snapRadius; dy <= snapRadius; dy++) {
+                for (int dx = -snapRadius; dx <= snapRadius; dx++) {
+                    int nx = mx + dx, ny = my + dy;
+                    if (nx < 0 || ny < 0 || nx >= originalImage.getWidth() || ny >= originalImage.getHeight()) continue;
+                    if (gradient[nx][ny] > bestGrad) {
+                        bestGrad = gradient[nx][ny];
+                        snapX = nx;
+                        snapY = ny;
+                    }
+                }
             }
         }
-        // Commit seed and refresh shortest-path tree.
-        seeds.add(newSeed);
-        computePathsFromSeed(newSeed.x, newSeed.y);
+        worker.requestLive(new LiveRequest(snapX, snapY, seedEpoch));
     }
 
     // Mouse listener and motion handling.
@@ -199,65 +237,41 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
             // Place the first seed.
             Point seed = new Point(x, y);
             seeds.add(seed);
-            computePathsFromSeed(x, y);
+            startSeed(seed);
         } else {
             Point firstSeed = firstPoint(seeds);
             // Close contour if click is near the first seed.
             if (firstSeed.distance(x, y) < 5.0 && seeds.size() > 1) {
-                // Finalize closing segment.
-                Point lastSeed = lastPoint(seeds);
-                Point target = new Point(firstSeed.x, firstSeed.y);
-                List<Point> closingSeg = buildPath(target.x, target.y);
-                if (!closingSeg.isEmpty() && firstPoint(closingSeg).equals(lastSeed)) {
-                    finalPaths.add(closingSeg);
-                }
                 closed = true;
+                currentPath = new ArrayList<>();
+                queueSegment(lastPoint(seeds), firstSeed, () -> {
+                    if (closed) extractRegion();
+                });
                 repaint();
-                extractRegion();
                 return;
             }
             // Otherwise add a new manual seed.
-            Point newSeed = new Point(x, y);
-            addSeed(newSeed);
+            addSeed(new Point(x, y));
         }
         repaint();
     }
 
     @Override
     public void mouseMoved(MouseEvent e) {
+        int mx = Math.max(0, Math.min(e.getX(), originalImage.getWidth() - 1));
+        int my = Math.max(0, Math.min(e.getY(), originalImage.getHeight() - 1));
+        cursor = new Point(mx, my);
         if (seeds.isEmpty() || closed) return;
-        int mx = e.getX(), my = e.getY();
-        mx = Math.max(0, Math.min(mx, originalImage.getWidth() - 1));
-        my = Math.max(0, Math.min(my, originalImage.getHeight() - 1));
-        int snapX = mx, snapY = my;
-
-        // Cursor snapping to the strongest edge response in local neighborhood.
-        if (snapRadius > 0) {
-            double bestGrad = gradient[mx][my];
-            for (int dy = -snapRadius; dy <= snapRadius; dy++) {
-                for (int dx = -snapRadius; dx <= snapRadius; dx++) {
-                    int nx = mx + dx, ny = my + dy;
-                    if (nx < 0 || ny < 0 || nx >= originalImage.getWidth() || ny >= originalImage.getHeight()) continue;
-                    if (gradient[nx][ny] > bestGrad) {
-                        bestGrad = gradient[nx][ny];
-                        snapX = nx;
-                        snapY = ny;
-                    }
-                }
-            }
-        }
-
-        // Update live-wire path to the current cursor target.
-        currentPath = buildPath(snapX, snapY);
-        repaint();
+        requestLiveWire(mx, my); // The result arrives on the Swing thread and repaints.
     }
 
     // Periodic virtual path update for automatic seed insertion.
     private void updateVirtualPath() {
         if (currentPath != null && !currentPath.isEmpty() && !closed) {
-            // Use live path endpoint as candidate virtual seed.
+            // The live path is the shortest path from the active seed to its endpoint,
+            // so it serves directly as the candidate virtual path.
             virtualSeed = lastPoint(currentPath);
-            List<Point> newVirtualPath = buildPath(virtualSeed.x, virtualSeed.y);
+            List<Point> newVirtualPath = new ArrayList<>(currentPath);
             virtualPaths.add(newVirtualPath);
 
             // Compare against existing virtual paths.
@@ -472,51 +486,96 @@ public class ImagePanel extends JPanel implements MouseListener, MouseMotionList
     public void mouseExited(MouseEvent e) {}
     public void mouseDragged(MouseEvent e) {}
 
-    // Binary min-heap of (pixel index, distance) in primitive arrays: no object per
-    // entry, unlike PriorityQueue<Node>. Duplicates are allowed; stale ones are skipped.
-    private static final class MinHeap {
-        private int[] node = new int[1024];
-        private double[] key = new double[1024];
-        private int size = 0;
+    // Marks a finalPaths entry whose path the worker has not delivered yet.
+    private static final class Pending extends ArrayList<Point> { }
 
-        void clear() { size = 0; }
-        boolean isEmpty() { return size == 0; }
-        double peekKey() { return key[0]; }
+    // A cursor target for the live wire, tagged with the seed it belongs to.
+    private static final class LiveRequest {
+        final int x, y, epoch;
+        LiveRequest(int x, int y, int epoch) { this.x = x; this.y = y; this.epoch = epoch; }
+    }
 
-        void push(int n, double k) {
-            if (size == node.length) {
-                node = Arrays.copyOf(node, size * 2);
-                key = Arrays.copyOf(key, size * 2);
-            }
-            int i = size++;
-            while (i > 0) { // sift up
-                int p = (i - 1) >>> 1;
-                if (key[p] <= k) break;
-                node[i] = node[p];
-                key[i] = key[p];
-                i = p;
-            }
-            node[i] = n;
-            key[i] = k;
+    // The one thread that runs searches. Queued jobs (seed changes, segments) run in
+    // order and are never skipped; the live-wire request is "latest wins".
+    private final class PathWorker extends Thread {
+        private final LinkedBlockingDeque<Runnable> jobs = new LinkedBlockingDeque<>();
+        private final Object lock = new Object();
+        private volatile LiveRequest live; // Newest cursor request.
+        private LiveRequest answered; // Last request served or skipped (worker thread only).
+        private int activeEpoch = -1; // Seed the search state belongs to (worker thread only).
+        private boolean idle = false; // Guarded by lock.
+
+        PathWorker() {
+            super("live-wire");
+            setDaemon(true);
         }
 
-        int pop() {
-            int top = node[0];
-            int n = node[--size];
-            double k = key[size];
-            int i = 0;
-            int half = size >>> 1;
-            while (i < half) { // sift down
-                int c = 2 * i + 1;
-                if (c + 1 < size && key[c + 1] < key[c]) c++;
-                if (k <= key[c]) break;
-                node[i] = node[c];
-                key[i] = key[c];
-                i = c;
+        void submit(Runnable job) {
+            synchronized (lock) {
+                jobs.add(job);
+                idle = false;
+                lock.notifyAll();
             }
-            node[i] = n;
-            key[i] = k;
-            return top;
+        }
+
+        void requestLive(LiveRequest r) {
+            synchronized (lock) {
+                live = r;
+                idle = false;
+                lock.notifyAll();
+            }
+        }
+
+        void activate(Point seed, int epoch) {
+            wire.reset(seed.x, seed.y);
+            activeEpoch = epoch;
+        }
+
+        void awaitIdle() throws InterruptedException {
+            synchronized (lock) {
+                while (!idle) lock.wait();
+            }
+        }
+
+        @Override
+        public void run() {
+            while (true) {
+                Runnable job = jobs.poll();
+                if (job != null) {
+                    job.run();
+                    continue;
+                }
+                LiveRequest r = live;
+                if (r != null && r != answered) {
+                    answered = r;
+                    if (r.epoch != activeEpoch) continue; // seed changed since; a newer request will come
+                    // Pause as soon as anything newer is waiting; progress is kept for the retry.
+                    List<Point> path = wire.pathOrNull(r.x, r.y, () -> live != r || !jobs.isEmpty());
+                    // Pre-empted. Every queued job changes the seed or closes the contour, so r is
+                    // stale either way; the progress made still speeds up the next request.
+                    if (path == null) continue;
+                    SwingUtilities.invokeLater(() -> {
+                        if (r.epoch == seedEpoch && !closed) {
+                            currentPath = path;
+                            repaint();
+                        }
+                    });
+                    continue;
+                }
+                synchronized (lock) {
+                    if (jobs.isEmpty() && live == answered) {
+                        idle = true;
+                        lock.notifyAll();
+                        while (jobs.isEmpty() && live == answered) {
+                            try {
+                                lock.wait();
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
